@@ -157,28 +157,71 @@ class deconvolution:
 
         return dff, z_dff, icel
 
+    # ------------------------------------------------------------------
+    # CHOOSING tau FOR YOUR GCaMP VARIANT
+    #
+    # tau is the indicator's fluorescence decay time constant in seconds.
+    # OASIS (AR1) does not take tau directly; it takes g, the fraction of
+    # fluorescence left one frame later:   g = exp(-1 / (tau * fs))
+    #
+    #   Indicator    tau (s)      g at 30 Hz   source
+    #   GCaMP6f      0.7          0.953        Suite2p recommendation
+    #   GCaMP6m      1.0          0.967        Suite2p recommendation
+    #   GCaMP6s      1.25 - 1.5   0.974-0.978  Suite2p recommendation
+    #   jGCaMP7f     ~0.26        0.880        Janelia half-decay 182 ms
+    #   jGCaMP8f     ~0.10        0.717        Janelia half-decay  67 ms
+    #   jGCaMP8m     ~0.17        0.822        Janelia half-decay 118 ms
+    #   jGCaMP8s     ~0.44        0.927        Janelia half-decay 307 ms
+    #
+    # The jGCaMP7f/8 rows are converted from half-decay times measured in
+    # cultured neurons (tau = t_half / ln 2). Decay in vivo is usually
+    # slower, so treat them as starting points / lower bounds, not settled
+    # values. The GCaMP6 rows are the values Suite2p recommends for its own
+    # deconvolution.
+    #
+    # tau=None (the default) keeps the original behaviour: g is estimated
+    # separately for each neuron from that neuron's own autocovariance.
+    # To see what the data implied, convert the returned g back:
+    #   tau = -1 / (fs * np.log(g))
+    #
+    # Changing tau rescales the deconvolved event amplitudes, so recheck any
+    # downstream amplitude threshold after changing it.
+    # ------------------------------------------------------------------
     @staticmethod
-    def decovolve(dff):
+    def decovolve(dff, tau=None, fs=30.0):
         """
         Perform deconvolution on DFF signals using OASIS method.
         
         Args:
             dff (ndarray): Delta F/F signal array of shape (neurons x timepoints)
+            tau (float, optional): Indicator decay time constant in seconds
+                (see the table above for which value to use for which GCaMP).
+                If None, the decay is estimated per neuron from the data.
+            fs (float): Imaging frame rate in Hz. Only used when tau is given.
             
         Returns:
             tuple: (denoisesig, deconvsig, dff_interp, options)
                 - denoisesig (ndarray): Denoised signal
                 - deconvsig (ndarray): Deconvolved signal
-                - dff_interp (ndarray): Interpolated DFF
+                - dff_interp (ndarray): AR coefficient g used for each neuron
+                  (the name is historical; this is not an interpolated DFF)
                 - options (ndarray): Lambda values used in deconvolution
         """
+        if tau is not None and (tau <= 0 or fs <= 0):
+            raise ValueError("tau and fs must both be positive")
         dff_interp = [] 
         denoisesig = []
         deconvsig = []
         options = []
         for neuron_number in range(dff.shape[0]):
+            if tau is None:
+                # original behaviour: estimate the decay from this neuron's trace
+                g_init = estimate_parameters(dff[neuron_number], 1)[0]
+            else:
+                # fixed indicator kinetics: g = exp(-1 / (tau * fs))
+                g_init = (float(np.exp(-1.0 / (tau * fs))),)
             c, s, b, g, lam = deconvolve(dff[neuron_number],
-                                       g=estimate_parameters(dff[neuron_number], 1)[0],
+                                       g=g_init,
                                        penalty=1)
             denoisesig.append(c)
             deconvsig.append(s)

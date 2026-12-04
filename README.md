@@ -62,8 +62,32 @@ conda env create -f mac_environment.yml
 - Deconvolution is computed with the OASIS algorithm.
 - The deconvolution class computes dF/F by subtracting and dividing by the 8th percentile baseline from a window of ~30 seconds (the size parameter) around each frame.
 - It then deconvolves these dF/F signals using the OASIS toolbox with the AR1 FOOPSI algorithm.
+- The decay kinetics used by OASIS can be set to match your indicator; see *Choosing tau for your GCaMP variant* below.
 - The code also loads and preprocesses imaging data from suite2p outputs; applies a neuropil correction (subtracting 0.7 * Fneu from F); z-scores the dF/F values
 - The class also contains optimized functions using Numba's JIT compilation for parallel processing of percentile calculations, making it computationally efficient for large datasets.
+
+#### Choosing tau for your GCaMP variant
+`deconv.decovolve(dff, tau=None, fs=30)` takes two kinetics settings:
+- **tau**: the indicator's fluorescence decay time constant, in seconds.
+- **fs**: the imaging frame rate, in Hz (only used when `tau` is given).
+
+OASIS does not take tau directly. The code converts it to the AR1 coefficient `g`, the fraction of fluorescence remaining one frame later: `g = exp(-1 / (tau * fs))`.
+
+| Indicator | tau (s) | g at 30 Hz | Source |
+|---|---|---|---|
+| GCaMP6f | 0.7 | 0.953 | Suite2p recommendation |
+| GCaMP6m | 1.0 | 0.967 | Suite2p recommendation |
+| GCaMP6s | 1.25 - 1.5 | 0.974 - 0.978 | Suite2p recommendation |
+| jGCaMP7f | ~0.26 | 0.880 | Janelia half-decay, 182 ms |
+| jGCaMP8f | ~0.10 | 0.717 | Janelia half-decay, 67 ms |
+| jGCaMP8m | ~0.17 | 0.822 | Janelia half-decay, 118 ms |
+| jGCaMP8s | ~0.44 | 0.927 | Janelia half-decay, 307 ms |
+
+- The GCaMP6 values are the ones [Suite2p recommends](https://suite2p.readthedocs.io/en/latest/parameters/) for its own deconvolution.
+- The jGCaMP7f and jGCaMP8 values are converted from half-decay times in the [Janelia cultured-neuron screen](https://www.janelia.org/jgcamp8-calcium-indicators) (`tau = t_half / ln 2`). Decay in vivo is usually slower, so treat these as starting points rather than settled values.
+- `tau=None` (the default) keeps the original behaviour: the decay is estimated separately for each neuron from its own trace. The value used for each neuron is returned as `dff_interp`; convert it back with `tau = -1 / (fs * ln(g))` to see what kinetics the data implied before fixing a value.
+- Example for GCaMP6s imaged at 30 Hz: `deconv.decovolve(dff, tau=1.25, fs=30)`.
+- Changing tau rescales the deconvolved event amplitudes, so recheck any amplitude threshold applied downstream.
 
 #### Virmen trial alignment
 - Alignment of VIRMEN trials with imaging frames is achieved by the VIRMEN iterations recorded in ClampX. 
