@@ -98,6 +98,70 @@ OASIS does not take tau directly. The code converts it to the AR1 coefficient `g
 - Imaging frame times come from peaks in the y-galvo signal. Each TSeries' frame count is read from its Bruker `.xml` (one `<Frame>` per frame), so both single-page TIFs (one file per frame) and multi-page OME-TIFs (many frames per file) are handled.
 - `align_virmen_data` checks that the total number of frame times matches the number of frames in the suite2p traces and raises an error if they differ (`check_frames=False` skips the check).
 
+#### Task layouts (`task`)
+- The rows of the VIRMEN `data` matrix differ between tasks. `alignment.VIRMEN_LAYOUTS` in `process_neural_data.py` names the rows for each one, and `task` picks the layout in `align_virmen_data` and `align_virmen_data_behavior_only`:
+  - `None`: standard T-maze layout (9 rows)
+  - `'MIT'`: MIT_Pilot layout (12 rows)
+  - `'retinotopy'`: drifting-bar retinotopy layout (13 rows)
+- To support another task, add its row map to `VIRMEN_LAYOUTS` and pass its name as `task`.
+
+#### Retinotopy sessions
+- To run or try this, use `retinotopy_alignment.ipynb` (see "Testing the retinotopy alignment" below). The code block here shows the calls it makes.
+- Retinotopy runs save `[rem(now,1) vr.position([1:2,4]) mvData(1:3) vr.currentWorld vr.sweepDirection vr.barPos vr.flickerPhase vr.sweepCount vr.inITI]` on each iteration and have no `_Cell.mat`.
+- With `task='retinotopy'` each trial is **one bar sweep plus the ITI after it**, cut from the `sweepCount` and `inITI` rows of the matrix (`get_retinotopy_sweeps`). A new sweep starts where `inITI` drops to 0, or where `sweepCount` / `sweepDirection` changes while the bar is on screen. A sweep still running when VIRMEN was stopped is left out. The number of sweeps per direction and their lengths are printed so they can be checked against the stimulus protocol.
+- `virmen_trial_info` holds `sweep_direction`, `sweep_count` and `world`. `movement_in_virmen_time` and `movement_in_imaging_time` hold `x_position`, `y_position`, `view_angle`, `mvData_1-3`, `current_world`, `sweep_direction`, `bar_pos`, `flicker_phase`, `sweep_count` and `in_ITI`.
+- A retinotopy run usually shares its date folder with a task run. Name its TSeries folder(s) and sync file(s) so only those are aligned, and point `virmen_base` at the retinotopy `.mat`:
+
+```python
+retinotopy_tseries = ['TSeries-12082026-1105-003']     # TSeries folder(s) of the retinotopy run
+retinotopy_sync = ['2026_12_08_0003.abf']              # sync file(s) recorded with them
+info['virmen_base'] = f'{virmen_folder}/AGKN-8-3L_261208_retinotopy'   # retinotopy .mat, without '.mat'
+
+# Frames of the retinotopy run inside the suite2p traces
+# (skip if suite2p was run on the retinotopy TSeries alone)
+start, stop = align.tseries_frame_range(info['imaging_base_path'], retinotopy_tseries)
+dff, deconv = activity['dff'][:, start:stop], activity['deconv'][:, start:stop]
+
+dataCell, data = align.load_virmen_data(info, task='retinotopy')          # dataCell is None
+virmen_acq = align.align_virmen_iterations_to_digidata(info['sync_base_path'], info['virmen_channel'],
+                                                       sync_files=retinotopy_sync)
+alignment_info = align.get_frame_times_parallel(info['imaging_base_path'], info['sync_base_path'],
+                                                info['galvo_channel'], plot_on=1,
+                                                tseries_folders=retinotopy_tseries, sync_files=retinotopy_sync)
+imaging = align.align_virmen_data(dff, deconv, virmen_acq, alignment_info, data, dataCell, 'retinotopy')
+```
+
+- `tseries_frame_range` assumes suite2p concatenated every TSeries of the date folder in sorted order.
+- `relative_frames` and `z_dff` are relative to the traces passed in, so here they refer to the retinotopy frames only. Add `start` to `relative_frames` to index the full-session traces.
+- The task run of the same session is aligned the same way: pass its own `tseries_folders` and `sync_files`, and slice the traces with its own `tseries_frame_range`.
+- Save the retinotopy structure under its own file name. `save_imaging_data` in the notebooks always writes `imaging_data.pkl` and would overwrite the task run's file.
+
+#### Testing the retinotopy alignment
+There are two ways to test it: the automated tests (no lab data, about 10 seconds) and the retinotopy notebook (demo or real session).
+
+**1. Automated tests.** From the repo folder, in the conda environment:
+
+```
+conda activate neural_analysis
+pip install pytest        # only if pytest is not installed yet
+python -m pytest tests -v
+```
+
+All 26 tests should pass. The files to read or change:
+- `tests/test_retinotopy.py`: cutting the matrix into sweeps, the retinotopy row names, resampling the stimulus to imaging frames, loading a `.mat` with no `_Cell.mat`. Run it alone with `python -m pytest tests/test_retinotopy.py -v`.
+- `tests/test_retinotopy_end_to_end.py`: a retinotopy run that shares a session with a task run, taken from files on disk through the whole pipeline.
+- `tests/test_file_selection.py`: `tseries_folders`, `sync_files` and `tseries_frame_range`.
+- `tests/test_existing_tasks.py`: checks that the T-maze and MIT alignment still give the same output as before.
+- `tests/synthetic_session.py`: builds the synthetic sessions. Edit `retinotopy_matrix()` to try a different sweep protocol.
+
+**2. The retinotopy notebook, `retinotopy_alignment.ipynb`.** It aligns one retinotopy run, shows a table and a plot of the sweeps, and saves to `retinotopy_imaging_data.pkl` (the task run's `imaging_data.pkl` is not touched).
+- Without lab data: set `DEMO = True` in section 2 and run all cells. It builds a small synthetic session with 8 complete sweeps and should report `8 / 8 sweeps aligned to imaging frames`.
+- On a real session: first run suite2p and Sections 0-1 of `processing_main.ipynb` so `all_activity_py.pkl` exists. Then fill in section 1 of the notebook (mouse, date, the retinotopy TSeries folder, sync file and `.mat`) and run all cells. The `task_or_retinotopy` cell of `processing_main.ipynb` is not needed: the notebook finds the retinotopy frames itself.
+- Check that:
+  - the printed `Retinotopy: N sweeps, per direction {...}` matches the stimulus protocol you ran,
+  - every sweep is a good trial and sweeps of one direction have about the same number of frames,
+  - in the plot the bar crosses the screen once per sweep and sweeps of the same direction overlap.
+
 #### Troubleshooting: few or no trials aligned
 - **Frame count mismatch error / `0 / N trials aligned`**: compare the per-sweep `frames` printed by `get_frame_times_parallel` with the frame counts in each TSeries `.xml` and with suite2p's `ops['nframes']`. These three should agree.
   - Very small frame counts (e.g. 5 per sweep) mean frames were counted from TIF files instead of the XML. Multi-page OME-TIFs hold ~1000 frames per file.
