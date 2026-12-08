@@ -106,7 +106,7 @@ OASIS does not take tau directly. The code converts it to the AR1 coefficient `g
 - To support another task, add its row map to `VIRMEN_LAYOUTS` and pass its name as `task`.
 
 #### Retinotopy sessions
-- To try this out, see "Testing the retinotopy alignment" below.
+- To run or try this, use `retinotopy_alignment.ipynb` (see "Testing the retinotopy alignment" below). The code block here shows the calls it makes.
 - Retinotopy runs save `[rem(now,1) vr.position([1:2,4]) mvData(1:3) vr.currentWorld vr.sweepDirection vr.barPos vr.flickerPhase vr.sweepCount vr.inITI]` on each iteration and have no `_Cell.mat`.
 - With `task='retinotopy'` each trial is **one bar sweep plus the ITI after it**, cut from the `sweepCount` and `inITI` rows of the matrix (`get_retinotopy_sweeps`). A new sweep starts where `inITI` drops to 0, or where `sweepCount` / `sweepDirection` changes while the bar is on screen. A sweep still running when VIRMEN was stopped is left out. The number of sweeps per direction and their lengths are printed so they can be checked against the stimulus protocol.
 - `virmen_trial_info` holds `sweep_direction`, `sweep_count` and `world`. `movement_in_virmen_time` and `movement_in_imaging_time` hold `x_position`, `y_position`, `view_angle`, `mvData_1-3`, `current_world`, `sweep_direction`, `bar_pos`, `flicker_phase`, `sweep_count` and `in_ITI`.
@@ -137,9 +137,9 @@ imaging = align.align_virmen_data(dff, deconv, virmen_acq, alignment_info, data,
 - Save the retinotopy structure under its own file name. `save_imaging_data` in the notebooks always writes `imaging_data.pkl` and would overwrite the task run's file.
 
 #### Testing the retinotopy alignment
-There are two ways to test it: on synthetic sessions (no lab data, about 10 seconds) and on a real session.
+There are two ways to test it: the automated tests (no lab data, about 10 seconds) and the retinotopy notebook (demo or real session).
 
-**1. Synthetic sessions.** From the repo folder, in the conda environment:
+**1. Automated tests.** From the repo folder, in the conda environment:
 
 ```
 conda activate neural_analysis
@@ -154,10 +154,13 @@ All 26 tests should pass. The files to read or change:
 - `tests/test_existing_tasks.py`: checks that the T-maze and MIT alignment still give the same output as before.
 - `tests/synthetic_session.py`: builds the synthetic sessions. Edit `retinotopy_matrix()` to try a different sweep protocol.
 
-**2. A real session.** In `processing_main.ipynb`, run the cells up to the one that saves `all_activity_py.pkl`. Then, in place of the cell that calls `align.load_virmen_data(info)`, run the code block under "Retinotopy sessions" above with your TSeries folder, sync file and retinotopy `.mat` filled in. Use the full-session traces as `activity` (`activity = all_activity`), not `processed_activity`: `tseries_frame_range` does the slicing, so the `task_or_retinotopy` cell is not needed. Check that:
-- the printed `Retinotopy: N sweeps, per direction {...}` matches the stimulus protocol you ran,
-- the printed sweep lengths are about equal (a warning lists sweeps shorter than half the median),
-- `imaging['trial_1']['movement_in_imaging_time']['bar_pos']` moves across the screen once per trial.
+**2. The retinotopy notebook, `retinotopy_alignment.ipynb`.** It aligns one retinotopy run, shows a table and a plot of the sweeps, and saves to `retinotopy_imaging_data.pkl` (the task run's `imaging_data.pkl` is not touched).
+- Without lab data: set `DEMO = True` in section 2 and run all cells. It builds a small synthetic session with 8 complete sweeps and should report `8 / 8 sweeps aligned to imaging frames`.
+- On a real session: first run suite2p and Sections 0-1 of `processing_main.ipynb` so `all_activity_py.pkl` exists. Then fill in section 1 of the notebook (mouse, date, the retinotopy TSeries folder, sync file and `.mat`) and run all cells. The `task_or_retinotopy` cell of `processing_main.ipynb` is not needed: the notebook finds the retinotopy frames itself.
+- Check that:
+  - the printed `Retinotopy: N sweeps, per direction {...}` matches the stimulus protocol you ran,
+  - every sweep is a good trial and sweeps of one direction have about the same number of frames,
+  - in the plot the bar crosses the screen once per sweep and sweeps of the same direction overlap.
 
 #### Troubleshooting: few or no trials aligned
 - **Frame count mismatch error / `0 / N trials aligned`**: compare the per-sweep `frames` printed by `get_frame_times_parallel` with the frame counts in each TSeries `.xml` and with suite2p's `ops['nframes']`. These three should agree.
