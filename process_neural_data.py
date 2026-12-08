@@ -283,12 +283,41 @@ class alignment:
     This class provides methods for synchronizing neural activity data with 
     behavioral timestamps and events during experimental trials.
     """
-    # Intialization methods 
+    # Rows of the virmen 'data' matrix for each task (0-indexed; row 0 is always time).
+    #   'rows'         : name -> row, in the order the names appear in movement_in_virmen_time
+    #   'imaging_keys' : names returned in movement_in_imaging_time (default: every name in 'rows').
+    #                    A name that is not in 'rows' stays at zero.
+    # To support a new task, add its row map here and pass its name as `task`.
+    VIRMEN_LAYOUTS = {
+        # standard T-maze layout (task=None)
+        None: {
+            'rows': {'y_position': 2, 'x_position': 1, 'view_angle': 3, 'x_velocity': 4,
+                     'y_velocity': 5, 'cw': 6, 'is_reward': 7, 'in_ITI': 8},
+            'imaging_keys': ['y_position', 'x_position', 'y_velocity', 'x_velocity',
+                             'view_angle', 'is_reward', 'in_ITI', 'pure_tones'],
+        },
+        # MIT_Pilot layout
+        'MIT': {
+            'rows': {'x_position': 1, 'y_position': 2, 'view_angle': 3, 'mvData_1': 4,
+                     'mvData_2': 5, 'mvData_3': 6, 'cuePos': 7, 'is_reward': 8,
+                     'in_ITI': 9, 'ball_center': 10},
+        },
+        # Retinotopy (drifting bar) layout, saved by virmen as
+        # [rem(now,1) vr.position([1:2,4]) mvData(1:3) vr.currentWorld vr.sweepDirection
+        #  vr.barPos vr.flickerPhase vr.sweepCount vr.inITI]
+        'retinotopy': {
+            'rows': {'x_position': 1, 'y_position': 2, 'view_angle': 3, 'mvData_1': 4,
+                     'mvData_2': 5, 'mvData_3': 6, 'current_world': 7, 'sweep_direction': 8,
+                     'bar_pos': 9, 'flicker_phase': 10, 'sweep_count': 11, 'in_ITI': 12},
+        },
+    }
+
+    # Intialization methods
     def __init__(self):
         pass
 
-    # 'PUBLIC' methods 
-    def load_virmen_data(self, info):
+    # 'PUBLIC' methods
+    def load_virmen_data(self, info, task=None):
         """
         Load and structure VirMEn behavioral data from MAT files.
         
@@ -308,7 +337,18 @@ class alignment:
             - Mouse and experiment metadata
             - Trial results and timing
             - Maze conditions and behavioral outcomes
+
+            task='retinotopy' loads only the data matrix from {virmen_base}.mat and returns
+            (None, data): retinotopy sessions have no trial outcomes, and their trials
+            (one per bar sweep) are cut from the matrix itself by get_retinotopy_sweeps.
         """
+        if task == 'retinotopy':
+            data = loadmat(f"{info['virmen_base']}.mat")
+            if 'data' not in data:
+                found = [k for k in data if not k.startswith('__')]
+                raise ValueError(f"{info['virmen_base']}.mat has no 'data' variable (found {found})")
+            return None, data
+
         # Load data and dataCell based on available files
         data = {}
         dataCell = {}
@@ -370,7 +410,7 @@ class alignment:
 
         return structured_dataCell, data  # Return as structured dictionaries
 
-    def align_virmen_iterations_to_digidata(self, base, virmen_channel):
+    def align_virmen_iterations_to_digidata(self, base, virmen_channel, sync_files=None):
         """
         Extract virmen iterations and timing information from digidata files using positive peaks.
         Return the location of each VIRMEN iteration in pClamp time broken into the corresponding pClamp file
@@ -379,6 +419,8 @@ class alignment:
             self: Instance of alignment class
             base (str): Base directory path containing sync files
             virmen_channel_number (int): Channel number for virmen data
+            sync_files (list): Optional names of the .abf files to use (e.g. only the files
+                recorded during a retinotopy run). Default: every .abf file in `base`.
             
         Returns:
             tuple: (acquisitions, updated_trial_its, sound_condition_array)
@@ -395,8 +437,9 @@ class alignment:
         plt.clf()
 
         # Get list of sync files
-        sync_files = [f for f in os.listdir(base) if f.endswith('.abf')]
-        sync_files = sorted(sync_files)  # Sort the files in ascending order
+        found_sync_files = [f for f in os.listdir(base) if f.endswith('.abf')]
+        found_sync_files = sorted(found_sync_files)  # Sort the files in ascending order
+        sync_files = self.select_files(found_sync_files, sync_files, 'Sync file(s)', base)
 
         # Initalize the acquisition structure 
         acquisitions = []
@@ -550,7 +593,7 @@ class alignment:
 
         return acquisitions   # Replace None with updated_trial_its if needed
 
-    def get_frame_times(self, imaging_base_path, sync_base_path, channel_number, plot_on):
+    def get_frame_times(self, imaging_base_path, sync_base_path, channel_number, plot_on, tseries_folders=None, sync_files=None):
         """
         Extract frame timing information from synchronization files for imaging data.
         Each sweep of a sync file corresponds to one TSeries folder; all sweeps of a file
@@ -562,6 +605,10 @@ class alignment:
             sync_base_path (str): Path to the synchronization files directory
             channel_number (int): Channel number for sync signal
             plot_on (bool): Whether to display diagnostic plots
+            tseries_folders (list): Optional names of the TSeries folders to use
+            sync_files (list): Optional names of the sync files to use. Name both to align one
+                run of a session on its own (e.g. only the retinotopy TSeries and its sync file).
+                Default: every TSeries folder and every sync file.
             
         Returns:
             list: List of dictionaries containing alignment information for each sync file:
@@ -581,14 +628,16 @@ class alignment:
         alignment_info = []
 
         # Determine if the sync files are in .abf or .h5 format
-        sync_files = [f for f in os.listdir(sync_base_path) if f.endswith('.abf') or f.endswith('.h5')]
-        sync_files = sorted(sync_files)  # Sort the files in ascending order
+        found_sync_files = [f for f in os.listdir(sync_base_path) if f.endswith('.abf') or f.endswith('.h5')]
+        found_sync_files = sorted(found_sync_files)  # Sort the files in ascending order
+        sync_files = self.select_files(found_sync_files, sync_files, 'Sync file(s)', sync_base_path)
 
         num_syncs = len(sync_files)
 
         # Ensure the total number of sweeps matches the number of TSeries
         # (each sweep of each sync file corresponds to one TSeries folder, in order)
-        tseries_folders = [f for f in os.listdir(imaging_base_path) if 'TSeries' in f]
+        found_tseries = [f for f in os.listdir(imaging_base_path) if 'TSeries' in f]
+        tseries_folders = self.select_files(found_tseries, tseries_folders, 'TSeries folder(s)', imaging_base_path)
         num_tseries = len(tseries_folders)
         sweeps_per_file = [self.get_abf_sweep_count(os.path.join(sync_base_path, f)) if f.endswith('.abf') else 1 for f in sync_files]
         total_sweeps = sum(sweeps_per_file)
@@ -629,7 +678,7 @@ class alignment:
 
         return alignment_info
 
-    def get_frame_times_parallel(self, imaging_base_path, sync_base_path, channel_number, plot_on):
+    def get_frame_times_parallel(self, imaging_base_path, sync_base_path, channel_number, plot_on, tseries_folders=None, sync_files=None):
         """
         Extract frame timing information from synchronization files for imaging data.
         Each sweep of a sync file corresponds to one TSeries folder; all sweeps of a file
@@ -641,6 +690,10 @@ class alignment:
             sync_base_path (str): Path to the synchronization files directory
             channel_number (int): Channel number for sync signal
             plot_on (bool): Whether to display diagnostic plots
+            tseries_folders (list): Optional names of the TSeries folders to use
+            sync_files (list): Optional names of the sync files to use. Name both to align one
+                run of a session on its own (e.g. only the retinotopy TSeries and its sync file).
+                Default: every TSeries folder and every sync file.
             
         Returns:
             list: List of dictionaries containing alignment information for each sync file:
@@ -660,15 +713,17 @@ class alignment:
         alignment_info = []
 
         # Determine if the sync files are in .abf or .h5 format
-        sync_files = [f for f in os.listdir(sync_base_path) if f.endswith('.abf') or f.endswith('.h5')]
-        sync_files = sorted(sync_files)  # Sort the files in ascending order
+        found_sync_files = [f for f in os.listdir(sync_base_path) if f.endswith('.abf') or f.endswith('.h5')]
+        found_sync_files = sorted(found_sync_files)  # Sort the files in ascending order
+        sync_files = self.select_files(found_sync_files, sync_files, 'Sync file(s)', sync_base_path)
 
         num_syncs = len(sync_files)
 
         # Ensure the total number of sweeps matches the number of TSeries
         # (each sweep of each sync file corresponds to one TSeries folder, in order)
         # sorted so TSeries folders pair with the (sorted) sync files by index
-        tseries_folders = sorted(f for f in os.listdir(imaging_base_path) if 'TSeries' in f)
+        found_tseries = sorted(f for f in os.listdir(imaging_base_path) if 'TSeries' in f)
+        tseries_folders = self.select_files(found_tseries, tseries_folders, 'TSeries folder(s)', imaging_base_path)
         num_tseries = len(tseries_folders)
         sweeps_per_file = [self.get_abf_sweep_count(os.path.join(sync_base_path, f)) if f.endswith('.abf') else 1 for f in sync_files]
         total_sweeps = sum(sweeps_per_file)
@@ -738,6 +793,59 @@ class alignment:
 
         return alignment_info
         
+    def select_files(self, found, requested, kind, folder):
+        """
+        Narrow a folder listing to the names the user asked for.
+
+        Args:
+            found (list): names found in the folder
+            requested (list or None): names to keep; None keeps `found` unchanged
+            kind (str): what the names are, for the error message
+            folder (str): folder that was listed, for the error message
+
+        Returns:
+            list: `found` when nothing was requested, otherwise the requested names, sorted
+
+        Raises:
+            ValueError: if a requested name is not in the folder
+        """
+        if requested is None:
+            return found
+        missing = [name for name in requested if name not in found]
+        if missing:
+            raise ValueError(f"{kind} not found in {folder}: {missing}. Available: {sorted(found)}")
+        return sorted(requested)
+
+    def tseries_frame_range(self, imaging_base_path, tseries_folders):
+        """
+        Find where a run of TSeries sits in activity traces that suite2p made from every
+        TSeries of the session (concatenated in sorted folder order).
+
+        Args:
+            imaging_base_path (str): Path to the imaging data directory
+            tseries_folders (list): names of the TSeries folders of interest (must be
+                consecutive in sorted order)
+
+        Returns:
+            tuple: (start, stop) frame indices, so that dff[:, start:stop] holds only the
+                frames of `tseries_folders`
+
+        Example:
+            start, stop = align.tseries_frame_range(info['imaging_base_path'], ['TSeries-12082026-003'])
+            retinotopy_dff = dff[:, start:stop]
+        """
+        all_tseries = sorted(f for f in os.listdir(imaging_base_path) if 'TSeries' in f)
+        wanted = self.select_files(all_tseries, tseries_folders, 'TSeries folder(s)', imaging_base_path)
+        positions = [all_tseries.index(name) for name in wanted]
+        if positions != list(range(positions[0], positions[0] + len(positions))):
+            raise ValueError(f"{wanted} are not consecutive among the TSeries folders {all_tseries}, "
+                             f"so they are not one continuous block of frames. Get the range of each block separately.")
+
+        frames = [self.count_tseries_frames(os.path.join(imaging_base_path, name)) for name in all_tseries]
+        start = sum(frames[:positions[0]])
+        stop = start + sum(frames[positions[0]:positions[-1] + 1])
+        return start, stop
+
     def check_frame_counts(self, alignment_info, dff):
         """
         Raise if the frame times detected from the sync files don't match the number of
@@ -765,8 +873,12 @@ class alignment:
             virmen_aq (list): List of dictionaries containing VirMEn acquisition data
             alignment_info (list): List of dictionaries with frame timing information
             data (dict): Raw VirMEn data dictionary
-            dataCell (dict): Processed VirMEn data organized by trials
-            task (str): 'MIT' for the MIT_Pilot virmen layout, None for the standard layout
+            dataCell (dict): Processed VirMEn data organized by trials (not used for retinotopy; pass None)
+            task (str): which virmen 'data' layout to use (see VIRMEN_LAYOUTS):
+                None for the standard T-maze layout, 'MIT' for the MIT_Pilot layout,
+                'retinotopy' for drifting-bar retinotopy. For retinotopy each trial is one
+                bar sweep plus the ITI after it, and virmen_trial_info holds
+                sweep_direction, sweep_count and world.
             check_frames (bool): Raise if sync frame times don't match the frames in dff (default True)
         
         Returns:
@@ -807,44 +919,40 @@ class alignment:
         previous_frames = 0
 
         
-        # Get number of trials
-        num_trials = len(dataCell)
-        
+        # Trial boundaries in virmen iterations: from the dataCell start/stop times,
+        # or one trial per bar sweep for retinotopy
+        trials = self.get_trial_bounds(virmen_data, dataCell, task)
+
+        # Retinotopy trials are cut on exact columns of the data matrix (iteration k is
+        # column k-1), so their movement data is read from those columns. The dataCell
+        # tasks keep their original slicing.
+        column_shift = 1 if task == 'retinotopy' else 0
+
         # Iterate through trials
-        for vr_trial in range(1, num_trials):
-            current_trial = f'trial_{vr_trial}'
-            next_trial = f'trial_{vr_trial + 1}'
-            
-            # Get trial start and end times
-            start_time = dataCell[current_trial]['start']
-            stop_time = dataCell[current_trial]['stop']
-            
-            # Get next trial start time if it exists
-            if next_trial in dataCell:
-                next_start_time = dataCell[next_trial]['start']
+        for current_trial, bounds in trials.items():
+            start_it = bounds['start_it']
+            end_it = bounds['end_it']
+            iti_start_it = bounds['iti_start_it']
+            iti_end_it = bounds['iti_end_it']
+
+            if task == 'retinotopy':
+                virmen_trial_info = bounds['virmen_trial_info']
             else:
-                continue
-            
-            # Find corresponding iterations for trial start and end points in VIRMEN data
-            start_it = np.argmin(np.abs(virmen_data[0, :] - start_time)) + 1
-            end_it = np.argmin(np.abs(virmen_data[0, :] - stop_time)) + 1
-            iti_end_it = np.argmin(np.abs(virmen_data[0, :] - next_start_time))
-            iti_start_it = end_it + 1
-        
-            
+                virmen_trial_info = {
+                    'correct': dataCell[current_trial]['correct'],
+                    'left_turn': dataCell[current_trial]['leftTurn'],
+                    'condition': dataCell[current_trial]['condition'],
+                    'iti_correct' : dataCell[current_trial]['itiCorrect'],
+                    'iti_incorrect' : dataCell[current_trial]['itiMiss']
+                }
+
             # Initialize the trial dictionary
             imaging[current_trial] = {
                 'start_it': start_it,
                 'end_it': end_it,
                 'iti_start_it': iti_start_it,
                 'iti_end_it': iti_end_it,
-                'virmen_trial_info': {
-                    'correct': dataCell[current_trial]['correct'],
-                    'left_turn': dataCell[current_trial]['leftTurn'],
-                    'condition': dataCell[current_trial]['condition'],
-                    'iti_correct' : dataCell[current_trial]['itiCorrect'],
-                    'iti_incorrect' : dataCell[current_trial]['itiMiss']
-                },
+                'virmen_trial_info': virmen_trial_info,
                 'dff': np.NaN,
                 'z_dff': np.NaN,
                 'deconv': np.NaN,
@@ -875,21 +983,18 @@ class alignment:
                     any(output_data['iteration_times'][output_data['iteration_ids'] == start_it] >= output_data['frame_times'][0]) and
                     any(output_data['iteration_times'][output_data['iteration_ids'] == end_it] <= alignment_info[file_ind]['frame_times'][-1])):
                     
-                    # Get movement data from the virmen data matrix 
-                    # movement_data = self.get_movement_data(virmen_data, start_it, iti_end_it)
-                    if task == 'MIT':
-                        movement_data = self.get_movement_data_MIT(virmen_data, start_it, iti_end_it)
-                    else:
-                        movement_data = self.get_movement_data(virmen_data, start_it, iti_end_it)
+                    # Get movement data from the virmen data matrix (rows named by the task's layout)
+                    movement_data = self.get_movement_data(virmen_data, start_it - column_shift,
+                                                           iti_end_it - column_shift, task)
 
                     imaging[current_trial]['movement_in_virmen_time'] = movement_data
-                    
+
                     # Get frame IDs corresponding to virmen iterations
                     # frame_ids = self.get_frame_ids(output_data, start_it, iti_end_it)
                     frame_ids = self.get_frame_ids(output_data, start_it, iti_end_it)
 
                     if len(frame_ids) == 0:
-                        print(f"Skipping trial {vr_trial} due to missing frame IDs")
+                        print(f"Skipping {current_trial} due to missing frame IDs")
                         continue
                         
                     imaging[current_trial]['frame_id'] = frame_ids
@@ -908,11 +1013,7 @@ class alignment:
                     })
                     
                     # Add movement in imaging time
-                    # movement_imaging = self.align_movement_to_imaging(movement_data, frame_ids, imaging[current_trial])
-                    if task == 'MIT':
-                        movement_imaging = self.align_movement_to_imaging_MIT(movement_data, frame_ids, imaging[current_trial])
-                    else:
-                        movement_imaging = self.align_movement_to_imaging(movement_data, frame_ids, imaging[current_trial])
+                    movement_imaging = self.align_movement_to_imaging(movement_data, frame_ids, imaging[current_trial], task)
 
                     imaging[current_trial]['movement_in_imaging_time'] = movement_imaging
                     
@@ -983,7 +1084,7 @@ class alignment:
 
         return imaging
     
-    def align_virmen_data_behavior_only(self, virmen_aq, data, dataCell):
+    def align_virmen_data_behavior_only(self, virmen_aq, data, dataCell, task=None):
         """
         Align VirMEn behavioral data with imaging data and organize into trial-by-trial format.
         
@@ -991,7 +1092,8 @@ class alignment:
             self: Instance of alignment class
             virmen_aq (list): List of dictionaries containing VirMEn acquisition data
             data (dict): Raw VirMEn data dictionary
-            dataCell (dict): Processed VirMEn data organized by trials
+            dataCell (dict): Processed VirMEn data organized by trials (not used for retinotopy; pass None)
+            task (str): virmen 'data' layout, as in align_virmen_data (None, 'MIT' or 'retinotopy')
         
         Returns:
             dict: Dictionary where each key is 'trial_X' containing:
@@ -1016,30 +1118,25 @@ class alignment:
         # not broken into individual acquisitions
         file_ind = 0
 
-        # Get number of trials
-        num_trials = len(dataCell)
+        # Trial boundaries in virmen iterations (see align_virmen_data)
+        trials = self.get_trial_bounds(virmen_data, dataCell, task)
+        column_shift = 1 if task == 'retinotopy' else 0
         
         # Iterate through trials
-        for vr_trial in range(1, num_trials):
-            current_trial = f'trial_{vr_trial}'
-            next_trial = f'trial_{vr_trial + 1}'
-            
-            # Get trial start and end times
-            start_time = dataCell[current_trial]['start']
-            stop_time = dataCell[current_trial]['stop']
-            
-            # Get next trial start time if it exists
-            if next_trial in dataCell:
-                next_start_time = dataCell[next_trial]['start']
+        for current_trial, bounds in trials.items():
+            start_it = bounds['start_it']
+            end_it = bounds['end_it']
+            iti_start_it = bounds['iti_start_it']
+            iti_end_it = bounds['iti_end_it']
+
+            if task == 'retinotopy':
+                virmen_trial_info = bounds['virmen_trial_info']
             else:
-                continue
-            
-            # Find corresponding iterations for trial start and end points in VIRMEN data
-            start_it = np.argmin(np.abs(virmen_data[0, :] - start_time)) + 1
-            end_it = np.argmin(np.abs(virmen_data[0, :] - stop_time)) + 1
-            iti_end_it = np.argmin(np.abs(virmen_data[0, :] - next_start_time))
-            iti_start_it = end_it + 1
-        
+                virmen_trial_info = {
+                    'correct': dataCell[current_trial]['correct'],
+                    'left_turn': dataCell[current_trial]['leftTurn'],
+                    'condition': dataCell[current_trial]['condition']
+                }
             
         # Initialize the trial dictionary
             behavior[current_trial] = {
@@ -1047,11 +1144,7 @@ class alignment:
                 'end_it': end_it,
                 'iti_start_it': iti_start_it,
                 'iti_end_it': iti_end_it,
-                'virmen_trial_info': {
-                    'correct': dataCell[current_trial]['correct'],
-                    'left_turn': dataCell[current_trial]['leftTurn'],
-                    'condition': dataCell[current_trial]['condition']
-                },
+                'virmen_trial_info': virmen_trial_info,
                 'file_num': np.NaN,
                 'movement_in_virmen_time': np.NaN,
                 'good_trial': np.NaN
@@ -1067,9 +1160,9 @@ class alignment:
                 # sync files should contain virmen iterations for the full length of the file, but not neccessarily frames
                 
                     
-                # Get movement data from the virmen data matrix 
-                # movement_data = self.get_movement_data(virmen_data, start_it, iti_end_it)
-                movement_data = self.get_movement_data(virmen_data, start_it, iti_end_it)
+                # Get movement data from the virmen data matrix (rows named by the task's layout)
+                movement_data = self.get_movement_data(virmen_data, start_it - column_shift,
+                                                       iti_end_it - column_shift, task)
                 behavior[current_trial]['movement_in_virmen_time'] = movement_data
 
 
@@ -1100,8 +1193,159 @@ class alignment:
                 
         return behavior
 
+    def get_trial_bounds(self, virmen_data, dataCell, task=None):
+        """
+        Find the virmen iterations that bound each trial.
+
+        Args:
+            self: Instance of alignment class
+            virmen_data (numpy.ndarray): virmen 'data' matrix (rows x iterations)
+            dataCell (dict): trial-by-trial virmen data from load_virmen_data (None for retinotopy)
+            task (str): None, 'MIT' or 'retinotopy'
+
+        Returns:
+            dict: 'trial_X' -> {'start_it', 'end_it', 'iti_start_it', 'iti_end_it'} in virmen
+                iterations as recorded on the sync channel. Retinotopy trials also carry
+                'virmen_trial_info'.
+
+        Notes:
+            - Standard and MIT tasks: boundaries are the dataCell start/stop times looked up in
+              the time row of the data matrix. The last dataCell trial is left out because it
+              has no following trial to mark the end of its ITI.
+            - Retinotopy: one trial per bar sweep, cut from the matrix (get_retinotopy_sweeps).
+        """
+        if task == 'retinotopy':
+            return self.get_retinotopy_sweeps(virmen_data)
+
+        trials = {}
+        num_trials = len(dataCell)
+        for vr_trial in range(1, num_trials):
+            current_trial = f'trial_{vr_trial}'
+            next_trial = f'trial_{vr_trial + 1}'
+
+            # the next trial's start marks the end of this trial's ITI
+            if next_trial not in dataCell:
+                continue
+
+            start_time = dataCell[current_trial]['start']
+            stop_time = dataCell[current_trial]['stop']
+            next_start_time = dataCell[next_trial]['start']
+
+            # Find corresponding iterations for trial start and end points in VIRMEN data
+            start_it = np.argmin(np.abs(virmen_data[0, :] - start_time)) + 1
+            end_it = np.argmin(np.abs(virmen_data[0, :] - stop_time)) + 1
+            iti_end_it = np.argmin(np.abs(virmen_data[0, :] - next_start_time))
+            iti_start_it = end_it + 1
+
+            trials[current_trial] = {
+                'start_it': start_it,
+                'end_it': end_it,
+                'iti_start_it': iti_start_it,
+                'iti_end_it': iti_end_it,
+            }
+        return trials
+
+    def get_retinotopy_sweeps(self, virmen_data):
+        """
+        Cut a retinotopy session into one trial per bar sweep, using the data matrix alone.
+
+        A sweep is a run of iterations with in_ITI == 0. A new sweep also starts wherever
+        sweep_count or sweep_direction changes while the bar is on screen, so sweeps that
+        follow each other with no ITI are still separated. Each trial runs from the first
+        iteration of its sweep to the last iteration before the next sweep, so it includes
+        the ITI that follows the sweep.
+
+        Args:
+            self: Instance of alignment class
+            virmen_data (numpy.ndarray): retinotopy 'data' matrix (13 rows x iterations)
+
+        Returns:
+            dict: 'trial_X' (numbered in order) -> {
+                'start_it', 'end_it': first and last iteration of the sweep,
+                'iti_start_it', 'iti_end_it': first and last iteration of the ITI after it
+                    (iti_start_it > iti_end_it when there is no ITI),
+                'virmen_trial_info': {'sweep_direction', 'sweep_count', 'world'}}
+            Iterations are numbered as on the sync channel: iteration k is column k-1.
+
+        Notes:
+            - A final sweep that is still running at the last iteration (session stopped
+              mid-sweep) is left out.
+            - Prints the number of sweeps per direction and their lengths so the result can be
+              checked against the stimulus protocol, and warns about unusually short sweeps.
+        """
+        rows = self.get_layout_rows(virmen_data, 'retinotopy')
+        in_iti = virmen_data[rows['in_ITI']] > 0
+        sweep_count = virmen_data[rows['sweep_count']]
+        sweep_direction = virmen_data[rows['sweep_direction']]
+        world = virmen_data[rows['current_world']]
+        num_its = virmen_data.shape[1]
+
+        # Columns where a sweep starts: the bar is on, and the column before was ITI or
+        # belonged to a different sweep
+        new_sweep = np.r_[True, in_iti[:-1] | (np.diff(sweep_count) != 0) | (np.diff(sweep_direction) != 0)]
+        starts = np.flatnonzero(~in_iti & new_sweep)
+        iti_columns = np.flatnonzero(in_iti)
+
+        def most_common(values):
+            unique, counts = np.unique(values, return_counts=True)
+            return unique[np.argmax(counts)]
+
+        sweeps = {}
+        for ind, start in enumerate(starts):
+            next_start = starts[ind + 1] if ind + 1 < len(starts) else num_its
+
+            # the sweep ends where its ITI begins, or at the next sweep if there is no ITI
+            iti_after = iti_columns[(iti_columns > start) & (iti_columns < next_start)]
+            stop = iti_after[0] - 1 if len(iti_after) > 0 else next_start - 1
+
+            if next_start == num_its and len(iti_after) == 0:
+                print(f"Retinotopy: last sweep (starting at iteration {start + 1}) was still running "
+                      f"when the session ended and is left out")
+                continue
+
+            sweeps[f'trial_{len(sweeps) + 1}'] = {
+                'start_it': int(start + 1),
+                'end_it': int(stop + 1),
+                'iti_start_it': int(stop + 2),
+                'iti_end_it': int(next_start),
+                'virmen_trial_info': {
+                    'sweep_direction': float(most_common(sweep_direction[start:stop + 1])),
+                    'sweep_count': int(most_common(sweep_count[start:stop + 1])),
+                    'world': int(most_common(world[start:stop + 1])),
+                },
+            }
+
+        # Summary to compare against the stimulus protocol
+        lengths = np.array([s['end_it'] - s['start_it'] + 1 for s in sweeps.values()])
+        directions = [s['virmen_trial_info']['sweep_direction'] for s in sweeps.values()]
+        per_direction = {d: directions.count(d) for d in sorted(set(directions))}
+        print(f"Retinotopy: {len(sweeps)} sweeps, per direction {per_direction}")
+        if len(lengths) > 0:
+            print(f"Retinotopy: sweep length {lengths.min()}-{lengths.max()} iterations (median {int(np.median(lengths))})")
+            short = [name for name, n in zip(sweeps, lengths) if n < 0.5 * np.median(lengths)]
+            if short:
+                warnings.warn(f"Retinotopy: {len(short)} sweep(s) are less than half the median length "
+                              f"({short[:10]}). Check sweep_count / in_ITI in the virmen data.")
+        return sweeps
+
     # 'PRIVATE' methods (not actually made private, but are only called internally)
-    def get_movement_data(self, data, start_it, iti_end_it):
+    def get_layout_rows(self, data, task=None):
+        """
+        Row map (name -> row of the virmen 'data' matrix) for a task, from VIRMEN_LAYOUTS.
+        Any task name that is not in VIRMEN_LAYOUTS uses the standard T-maze layout.
+
+        Raises:
+            ValueError: if the data matrix has too few rows for the layout
+        """
+        rows = self.VIRMEN_LAYOUTS.get(task, self.VIRMEN_LAYOUTS[None])['rows']
+        rows_needed = max(rows.values()) + 1
+        if data.shape[0] < rows_needed:
+            name = task if task in self.VIRMEN_LAYOUTS and task is not None else 'standard'
+            raise ValueError(f"The {name} layout needs a virmen data matrix with at least {rows_needed} rows, "
+                             f"but this one has {data.shape[0]}. Check the `task` setting and the virmen file.")
+        return rows
+
+    def get_movement_data(self, data, start_it, iti_end_it, task=None):
         """
         Extract movement-related data for a specific trial period.
         
@@ -1110,62 +1354,25 @@ class alignment:
             data (numpy.ndarray): Raw VirMEn data array containing movement information
             start_it (int): Starting iteration index
             iti_end_it (int): Ending iteration index (including ITI)
+            task (str): virmen 'data' layout (None, 'MIT' or 'retinotopy'; see VIRMEN_LAYOUTS)
             
         Returns:
-            dict: Dictionary containing movement data with keys:
+            dict: One array per name in the task's layout. For the standard layout:
                 - y_position: Y-coordinate positions
                 - x_position: X-coordinate positions
                 - view_angle: Viewing angles
                 - x_velocity: Velocity along X-axis
                 - y_velocity: Velocity along Y-axis
-                - cw: Clockwise rotation values
+                - cw: Current world
                 - is_reward: Reward state indicators
                 - in_ITI: Inter-trial interval indicators
         """
-        return {
-            'y_position': data[2, start_it:iti_end_it + 1],
-            'x_position': data[1, start_it:iti_end_it + 1],
-            'view_angle': data[3, start_it:iti_end_it + 1],
-            'x_velocity': data[4, start_it:iti_end_it + 1],
-            'y_velocity': data[5, start_it:iti_end_it + 1],
-            'cw': data[6, start_it:iti_end_it + 1],
-            'is_reward': data[7, start_it:iti_end_it + 1],
-            'in_ITI': data[8, start_it:iti_end_it + 1]
-        }
+        rows = self.get_layout_rows(data, task)
+        return {name: data[row, start_it:iti_end_it + 1] for name, row in rows.items()}
 
     def get_movement_data_MIT(self, data, start_it, iti_end_it):
-        """
-        Extract movement-related data for a specific trial period.
-        
-        Args:
-            self: Instance of alignment class
-            data (numpy.ndarray): Raw VirMEn data array containing movement information
-            start_it (int): Starting iteration index
-            iti_end_it (int): Ending iteration index (including ITI)
-            
-        Returns:
-            dict: Dictionary containing movement data with keys:
-                - y_position: Y-coordinate positions
-                - x_position: X-coordinate positions
-                - view_angle: Viewing angles
-                - x_velocity: Velocity along X-axis
-                - y_velocity: Velocity along Y-axis
-                - cw: Clockwise rotation values
-                - is_reward: Reward state indicators
-                - in_ITI: Inter-trial interval indicators
-        """
-        return {
-            'x_position': data[1, start_it:iti_end_it + 1],
-            'y_position': data[2, start_it:iti_end_it + 1],
-            'view_angle': data[3, start_it:iti_end_it + 1],
-            'mvData_1': data[4, start_it:iti_end_it + 1],
-            'mvData_2': data[5, start_it:iti_end_it + 1],
-            'mvData_3': data[6, start_it:iti_end_it + 1],
-            'cuePos': data[7, start_it:iti_end_it + 1],
-            'is_reward': data[8, start_it:iti_end_it + 1],
-            'in_ITI': data[9, start_it:iti_end_it + 1],
-            'ball_center': data[10, start_it:iti_end_it + 1],
-        }
+        """Movement data for the MIT_Pilot layout. Same as get_movement_data(..., task='MIT')."""
+        return self.get_movement_data(data, start_it, iti_end_it, 'MIT')
 
     def get_frame_ids(self, output_data, start_it, end_it):
         """
@@ -1218,7 +1425,7 @@ class alignment:
             
         return np.array(frame_ids)
 
-    def align_movement_to_imaging(self, movement_data, frame_ids, trial_dict):
+    def align_movement_to_imaging(self, movement_data, frame_ids, trial_dict, task=None):
         """
         Align movement data to imaging frame timestamps.
         
@@ -1227,9 +1434,11 @@ class alignment:
             movement_data (dict): Dictionary containing movement data in VirMEn time
             frame_ids (numpy.ndarray): Array of frame IDs for alignment
             trial_dict (dict): Dictionary containing trial information including DFF data
+            task (str): virmen 'data' layout (None, 'MIT' or 'retinotopy'; see VIRMEN_LAYOUTS)
             
         Returns:
-            dict: Dictionary containing movement data aligned to imaging frames with keys:
+            dict: Movement data aligned to imaging frames, one array per name in the task's
+                layout. For the standard layout:
                 - y_position: Y-coordinate positions
                 - x_position: X-coordinate positions
                 - y_velocity: Velocity along Y-axis
@@ -1244,17 +1453,9 @@ class alignment:
             - Maps movement data to corresponding imaging frames
             - Uses NaN for frames without corresponding movement data
         """
+        layout = self.VIRMEN_LAYOUTS.get(task, self.VIRMEN_LAYOUTS[None])
         num_frames = len(trial_dict['dff'][0])
-        movement_imaging = {
-            'y_position': np.zeros(num_frames),
-            'x_position': np.zeros(num_frames),
-            'y_velocity': np.zeros(num_frames),
-            'x_velocity': np.zeros(num_frames),
-            'view_angle': np.zeros(num_frames),
-            'is_reward': np.zeros(num_frames),
-            'in_ITI': np.zeros(num_frames),
-            'pure_tones': np.zeros(num_frames)
-        }
+        movement_imaging = {key: np.zeros(num_frames) for key in layout.get('imaging_keys', layout['rows'])}
         
         # Fill in movement data
         # transforms movement data into imaging time from virmen 'data' time
@@ -1274,64 +1475,9 @@ class alignment:
         
         return movement_imaging
 
-    
     def align_movement_to_imaging_MIT(self, movement_data, frame_ids, trial_dict):
-        """
-        Align movement data to imaging frame timestamps.
-        
-        Args:
-            self: Instance of alignment class
-            movement_data (dict): Dictionary containing movement data in VirMEn time
-            frame_ids (numpy.ndarray): Array of frame IDs for alignment
-            trial_dict (dict): Dictionary containing trial information including DFF data
-            
-        Returns:
-            dict: Dictionary containing movement data aligned to imaging frames with keys:
-                - y_position: Y-coordinate positions
-                - x_position: X-coordinate positions
-                - y_velocity: Velocity along Y-axis
-                - x_velocity: Velocity along X-axis
-                - view_angle: Viewing angles
-                - is_reward: Reward state indicators
-                - in_ITI: Inter-trial interval indicators
-                - pure_tones: Pure tone indicators
-                
-        Notes:
-            - Creates zero-filled arrays for each movement variable
-            - Maps movement data to corresponding imaging frames
-            - Uses NaN for frames without corresponding movement data
-        """
-        num_frames = len(trial_dict['dff'][0])
-        movement_imaging = {
-            'x_position': np.zeros(num_frames),
-            'y_position': np.zeros(num_frames),
-            'view_angle': np.zeros(num_frames),
-            'mvData_1': np.zeros(num_frames),
-            'mvData_2': np.zeros(num_frames),
-            'mvData_3': np.zeros(num_frames),
-            'cuePos': np.zeros(num_frames),
-            'is_reward': np.zeros(num_frames),
-            'in_ITI': np.zeros(num_frames),
-            'ball_center': np.zeros(num_frames),
-        }
-        
-        # Fill in movement data
-        # transforms movement data into imaging time from virmen 'data' time
-        # the behavior values from the first iteration in the bound of a frame 
-        # are assigned to that frame. If no iteration corresponds to a frame, 
-        # nans are assigned. 
-        for frame in range(num_frames):
-            idx = np.where(frame_ids - frame_ids[0] + 1 == frame + 1)[0]
-            if len(idx) > 0:
-                idx = idx[0]
-                for key in movement_data.keys():
-                    if key in movement_imaging:
-                        movement_imaging[key][frame] = movement_data[key][idx]
-            else:
-                for key in movement_imaging.keys():
-                    movement_imaging[key][frame] = np.nan
-        
-        return movement_imaging
+        """Imaging-time movement for the MIT_Pilot layout. Same as align_movement_to_imaging(..., task='MIT')."""
+        return self.align_movement_to_imaging(movement_data, frame_ids, trial_dict, 'MIT')
 
     def load_sync_data(self, handle, sweep_number=0):
 
